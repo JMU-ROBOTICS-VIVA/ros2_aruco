@@ -18,7 +18,7 @@ Parameters:
    marker_size (float)
       - Size of the Aruco markers in meters (default: 0.0625).
    aruco_dictionary_id (string)
-      - Dictionary used for detecting Aruco markers (default: DICT_5X5_250).
+      - Dictionary used for detecting Aruco markers (default: DICT_6X6_250).
    image_topic (string)
       - The image topic to subscribe to for input images (default: /camera/image_raw).
    camera_info_topic (string)
@@ -47,7 +47,7 @@ import numpy as np
 import cv2
 import tf_transformations
 from sensor_msgs.msg import CameraInfo, Image
-from geometry_msgs.msg import Pose, TransformStamped
+from geometry_msgs.msg import Pose, TransformStamped, Point32
 from visualization_msgs.msg import Marker, MarkerArray
 from std_msgs.msg import ColorRGBA
 from optimus_msgs.msg import ItemArray, Item  # Importing from optimus_msgs
@@ -74,7 +74,7 @@ class ArucoNode(rclpy.node.Node):
 
         self.declare_parameter(
             name="aruco_dictionary_id",
-            value="DICT_5X5_250",
+            value="DICT_6X6_250",
             descriptor=ParameterDescriptor(
                 type=ParameterType.PARAMETER_STRING,
                 description="Dictionary that was used to generate markers.",
@@ -160,6 +160,9 @@ class ArucoNode(rclpy.node.Node):
         self.items_pub = self.create_publisher(ItemArray, "items", qos_pub_profile)
         self.markers_pub = self.create_publisher(MarkerArray, "item_markers", qos_pub_profile)
 
+        # Create a publisher for annotated image
+        self.annotated_image_pub = self.create_publisher(Image, "aruco_annotated_image", 10)
+
         # Set up fields for camera parameters
         self.info_msg = None
         self.intrinsic_mat = None
@@ -179,7 +182,8 @@ class ArucoNode(rclpy.node.Node):
             self.get_logger().warn("No camera info has been received!")
             return
 
-        cv_image = self.bridge.imgmsg_to_cv2(img_msg, desired_encoding="mono8")
+        # Convert ROS Image message to OpenCV image
+        cv_image = self.bridge.imgmsg_to_cv2(img_msg, desired_encoding="bgr8")
         item_array = ItemArray()
         marker_array = MarkerArray()
 
@@ -198,70 +202,152 @@ class ArucoNode(rclpy.node.Node):
         self.items_pub.publish(item_array)
         self.markers_pub.publish(marker_array)
 
+        # Publish the annotated image
+        annotated_image_msg = self.bridge.cv2_to_imgmsg(cv_image, encoding="bgr8")
+        annotated_image_msg.header.stamp = img_msg.header.stamp
+        self.annotated_image_pub.publish(annotated_image_msg)
+
     def detect_aruco_markers(self, cv_image, item_array, marker_array, img_msg):
         corners, marker_ids, rejected = cv2.aruco.detectMarkers(cv_image, self.aruco_dictionary, parameters=self.aruco_parameters)
         if marker_ids is not None:
+            # Draw detected markers on the image
+            cv2.aruco.drawDetectedMarkers(cv_image, corners, marker_ids)
+            
             rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(corners, self.marker_size, self.intrinsic_mat, self.distortion)
             for i, marker_id in enumerate(marker_ids):
-                item = self.create_item(marker_id[0], corners[i], tvecs[i], rvecs[i], img_msg)
+                item = self.create_item(marker_id[0], f'ArUco-{marker_id[0]}', corners[i], tvecs[i], rvecs[i], img_msg)
                 item_array.items.append(item)
 
-                marker = self.create_marker(marker_id[0], item, img_msg)
+                marker = self.create_marker(item, img_msg)
                 marker_array.markers.append(marker)
-
+                
                 self.publish_transform(item, marker_id[0], img_msg)
+                
+                # Draw the axes for the detected diamond marker
+                cv2.drawFrameAxes(cv_image, self.intrinsic_mat, self.distortion, rvecs[i], tvecs[i], 0.1)
 
     def detect_charuco_diamond_markers(self, cv_image, item_array, marker_array, img_msg):
+        # Convert the image to grayscale
+        gray_image = cv2.cvtColor(cv_image, cv2.COLOR_BGR2GRAY)
+
         # Detect standard ArUco markers
-        corners, marker_ids, rejected = cv2.aruco.detectMarkers(cv_image, self.aruco_dictionary, parameters=self.aruco_parameters)
-        
-        # Detect ChArUco diamonds from the detected ArUco markers
-        diamond_corners, diamond_ids = cv2.aruco.detectCharucoDiamond(cv_image, corners, marker_ids, self.marker_size / 2, self.intrinsic_mat, self.distortion)
-        
-        if diamond_ids is not None:
-            # Estimate pose for each detected diamond marker
-            rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(diamond_corners, self.marker_size, self.intrinsic_mat, self.distortion)
-            
-            # Process each detected diamond
-            for i, diamond_id in enumerate(diamond_ids):
-                diamond_name = f"Diamond_{diamond_id[0]}_{diamond_id[1]}_{diamond_id[2]}_{diamond_id[3]}"
-                
-                # Create item for the diamond marker with the pose information
-                item = self.create_item(diamond_name, diamond_corners[i], tvecs[i], rvecs[i], img_msg, is_diamond=True)
-                item_array.items.append(item)
+        corners, marker_ids, rejected = cv2.aruco.detectMarkers(
+            gray_image, self.aruco_dictionary, parameters=self.aruco_parameters
+        )
 
-                # Create marker for visualization
-                marker = self.create_marker(diamond_name, item, img_msg)
-                marker_array.markers.append(marker)
+        if marker_ids is not None and len(marker_ids) > 0:
+            marker_ids = marker_ids.flatten()
 
-                # Publish transform for RViz visualization
-                self.publish_transform(item, diamond_name, img_msg)
+            # Ensure marker size and square length are valid
+            marker_length = self.marker_size  # Marker side length
+            square_length = marker_length * 1.25  # ChArUco squares are larger than ArUco markers
 
+            # Detect ChArUco diamonds
+            diamond_corners, diamond_ids = cv2.aruco.detectCharucoDiamond(
+                gray_image, corners, marker_ids, square_length / marker_length, 
+                cameraMatrix=self.intrinsic_mat, distCoeffs=self.distortion
+            )
+
+            if diamond_ids is not None:
+                # Draw the detected diamonds on the image
+                cv2.aruco.drawDetectedDiamonds(cv_image, diamond_corners, diamond_ids)
+
+                # Estimate the pose of the diamond markers
+                rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
+                    diamond_corners, self.marker_size, self.intrinsic_mat, self.distortion
+                )
+
+                # Process each detected diamond
+                for i, diamond_id in enumerate(diamond_ids):
+                    # Flatten the diamond_id if it's a 2D array
+                    flat_diamond_id = diamond_id.flatten()
+
+                    # Ensure the diamond_id has 4 elements
+                    if len(flat_diamond_id) == 4:
+                        diamond_name = f"Diamond_{flat_diamond_id[0]}_{flat_diamond_id[1]}_{flat_diamond_id[2]}_{flat_diamond_id[3]}"
+
+                        # Create item for the diamond marker
+                        item = self.create_item(flat_diamond_id[0], diamond_name, diamond_corners[i], tvecs[i], rvecs[i], img_msg)
+                        item_array.items.append(item)
+
+                        # Create marker for visualization
+                        marker = self.create_marker(item, img_msg)
+                        marker_array.markers.append(marker)
+
+                        # Publish transform for RViz visualization
+                        self.publish_transform(item, diamond_name, img_msg)
+
+                        # Draw the axes for the detected diamond marker
+                        cv2.drawFrameAxes(cv_image, self.intrinsic_mat, self.distortion, rvecs[i], tvecs[i], 0.1)
+                    else:
+                        self.get_logger().warn(f"Diamond {i} has unexpected ID format: {diamond_id}")
+            else:
+                self.get_logger().warn("No ChArUco diamonds detected.")
 
     def detect_charuco_board_markers(self, cv_image, item_array, marker_array, img_msg):
-        # Assuming you have a ChArUco board detection logic
-        # For simplicity, we assume you have already defined your ChArUco board parameters
-        # You can define your board size, square size, and marker size when initializing the board
-        charuco_board = cv2.aruco.CharucoBoard_create(5, 7, 0.04, 0.02, self.aruco_dictionary)  # Example size
-        corners, ids, rejected = cv2.aruco.detectMarkers(cv_image, self.aruco_dictionary, parameters=self.aruco_parameters)
-        if ids is not None:
-            _, charuco_corners, charuco_ids = cv2.aruco.interpolateCornersCharuco(corners, ids, cv_image, charuco_board)
-            if charuco_ids is not None:
-                rvec, tvec = cv2.aruco.estimatePoseCharucoBoard(charuco_corners, charuco_ids, charuco_board, self.intrinsic_mat, self.distortion)
-                item = self.create_item(f"ChArUcoBoard_{charuco_ids.flatten()}", charuco_corners, tvec, rvec, img_msg)
-                item_array.items.append(item)
+        gray_image = cv2.cvtColor(cv_image, cv2.COLOR_BGR2GRAY)
 
-                marker = self.create_marker(f"ChArUcoBoard_{charuco_ids.flatten()}", item, img_msg)
-                marker_array.markers.append(marker)
+        # Detect ArUco markers in the image
+        corners, marker_ids, rejected = cv2.aruco.detectMarkers(
+            gray_image, self.aruco_dictionary, parameters=self.aruco_parameters
+        )
 
-                self.publish_transform(item, f"ChArUcoBoard_{charuco_ids.flatten()}", img_msg)
+        if marker_ids is not None and len(marker_ids) > 0:
+            # Create the ChArUco board with the updated constructor
+            charuco_board = cv2.aruco.CharucoBoard((5, 7), 0.04, 0.02, self.aruco_dictionary)
 
-    def create_item(self, marker_id, corners, tvec, rvec, img_msg, is_diamond=False):
+            # Interpolate ChArUco corners
+            num_corners, charuco_corners, charuco_ids = cv2.aruco.interpolateCornersCharuco(
+                corners, marker_ids, gray_image, charuco_board
+            )
+
+            if num_corners > 0:
+                # Initialize rvec and tvec for pose estimation
+                rvec = np.zeros((3, 1), dtype=np.float64)
+                tvec = np.zeros((3, 1), dtype=np.float64)
+
+                # Estimate the pose of the Charuco board
+                retval, rvec, tvec = cv2.aruco.estimatePoseCharucoBoard(
+                    charuco_corners, charuco_ids, charuco_board, 
+                    self.intrinsic_mat, self.distortion, rvec, tvec
+                )
+
+                if retval:
+                    # Draw the pose axes on the image
+                    # Adjust axis size based on the board size or the scene
+                    axis_size = 0.1
+                    cv2.drawFrameAxes(cv_image, self.intrinsic_mat, self.distortion, rvec, tvec, axis_size)
+
+                    # Publish data for each detected corner
+                    for i, charuco_id in enumerate(charuco_ids):
+                        item = self.create_item(
+                            charuco_id[0], f"ChArUco_{charuco_id[0]}", 
+                            charuco_corners[i], tvec, rvec, img_msg
+                        )
+                        item_array.items.append(item)
+                        marker = self.create_marker(item, img_msg)
+                        marker_array.markers.append(marker)
+
+                    self.publish_transform(item, f"ChArUco_{charuco_id[0]}", img_msg)
+                else:
+                    self.get_logger().warn("Pose estimation for ChArUco board failed.")
+
+
+    def create_item(self, marker_id, name, corners, tvec, rvec, img_msg):
         item = Item()
-        item.id = marker_id if not is_diamond else -1  # Use -1 for diamonds since it is not a single ID
+        item.id = int(marker_id)
+        
+        # Reshape tvec if necessary
+        if tvec is not None and tvec.shape == (3, 1):
+            tvec = tvec.reshape(1, 3)
+
         item.pose.position.x = tvec[0][0]
         item.pose.position.y = tvec[0][1]
         item.pose.position.z = tvec[0][2]
+
+        # Reshape rvec if necessary
+        if rvec is not None and rvec.shape == (3, 1):
+            rvec = rvec.reshape(1, 3)
 
         rot_matrix = np.eye(4)
         rot_matrix[0:3, 0:3] = cv2.Rodrigues(np.array(rvec[0]))[0]
@@ -272,27 +358,32 @@ class ArucoNode(rclpy.node.Node):
         item.pose.orientation.z = quat[2]
         item.pose.orientation.w = quat[3]
 
-        item.name = f"Marker_{marker_id}" if not is_diamond else f"Diamond_{marker_id}"
+        item.name = name
         item.confidence = 1.0
-        item.color = ColorRGBA(1.0, 0.0, 0.0, 1.0)
-        item.pixel.x = corners[0][0][0]
-        item.pixel.y = corners[0][0][1]
-
+        item.color = ColorRGBA(r=1.0, g=0.0, b=0.0, a=1.0)
+        
+        # Handle both types of corners (ChArUco board and ArUco markers)
+        if len(corners) == 1:
+            # For ChArUco board
+            item.pixel = Point32(x=float(corners[0][0]), y=float(corners[0][1]), z=0.0)
+        else:
+            # For standard ArUco markers
+            item.pixel = Point32(x=float(corners[0][0][0]), y=float(corners[0][0][1]), z=0.0)
+        
         return item
 
-    def create_marker(self, marker_id, item, img_msg):
+    def create_marker(self, item, img_msg):
         marker = Marker()
         marker.header.frame_id = self.camera_frame or img_msg.header.frame_id
         marker.header.stamp = img_msg.header.stamp
-        marker.ns = "aruco_marker"
-        marker.id = marker_id if isinstance(marker_id, int) else hash(marker_id)  # Use hash for diamond names
+        marker.id = item.id
         marker.type = Marker.CUBE
         marker.action = Marker.ADD
         marker.pose = item.pose
         marker.scale.x = self.marker_size
         marker.scale.y = self.marker_size
-        marker.scale.z = 0.01
-        marker.color = ColorRGBA(0.0, 1.0, 0.0, 1.0)
+        marker.scale.z = 0.001
+        marker.color = item.color
         marker.lifetime = rclpy.duration.Duration(seconds=0.5).to_msg()
         return marker
 
