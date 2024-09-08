@@ -5,7 +5,7 @@
   <version>0.2.0</version>
   <description>ROS2 Aruco Marker Tracking for Optimus</description>
   <maintainer email="tommy@bytemotion.se">tommy</maintainer>
-  <license>TODO: License declaration</license>
+  <license>Apache-2.0</license>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
@@ -14,6 +14,9 @@
 
   <depend>optimus_msgs</depend>
   <depend>rclpy</depend>
+  <depend>opencv</depend>
+  <depend>cv_bridge</depend>
+  <depend>sensor_msgs</depend>
 
   <export>
     <build_type>ament_python</build_type>

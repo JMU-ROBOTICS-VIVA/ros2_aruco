@@ -150,8 +150,8 @@ class ArucoNode(rclpy.node.Node):
             self.get_logger().error(f"Invalid aruco_dictionary_id: {dictionary_id_name}")
             return
 
-        self.aruco_dictionary = cv2.aruco.Dictionary_get(dictionary_id)
-        self.aruco_parameters = cv2.aruco.DetectorParameters_create()
+        self.aruco_dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
+        self.aruco_parameters = cv2.aruco.DetectorParameters()
         self.bridge = CvBridge()
 
         # Publishers and Subscribers with QoS profiles
