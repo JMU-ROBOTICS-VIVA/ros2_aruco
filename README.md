@@ -10,7 +10,7 @@ pip3 install opencv-contrib-python transforms3d
 
 ## ROS2 API for the ros2_aruco Node
 
-This node locates Aruco markers in images and publishes their IDs and poses. It supports Canonical Aruco markers, ChArUco diamond markers, and ChArUco boards, which can be selected via the `marker_type` parameter.
+This node locates Aruco markers in images and publishes their . It supports Canonical Aruco markers, ChArUco diamond markers, and ChArUco boards, which can be selected via the `marker_type` parameter.
 
 ### Subscribed Topics:
 * `/camera/image_raw` (`sensor_msgs.msg.Image`) - Receives raw image data from the camera.
@@ -62,7 +62,8 @@ optional arguments:
   -h, --help     Show this help message and exit.
   --id ID        Marker ID to generate (default: 1).
   --size SIZE    Side length in pixels (default: 200).
-  --dictionary   Dictionary to use. Valid options include: DICT_4X4_100, DICT_4X4_1000,
+  --dictionary   Dictionary to use. Valid options include:
+                 DICT_4X4_100, DICT_4X4_1000,
                  DICT_4X4_250, DICT_4X4_50, DICT_5X5_100, DICT_5X5_1000, DICT_5X5_250,
                  DICT_5X5_50, DICT_6X6_100, DICT_6X6_1000, DICT_6X6_250, DICT_6X6_50,
                  DICT_7X7_100, DICT_7X7_1000, DICT_7X7_250, DICT_7X7_50, DICT_ARUCO_ORIGINAL

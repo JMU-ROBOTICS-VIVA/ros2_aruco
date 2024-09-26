@@ -1,6 +1,7 @@
 /aruco_node:
   ros__parameters:
     marker_size: 0.055
-    aruco_dictionary_id: DICT_5X5_250
+    aruco_dictionary_id: DICT_6X6_250
     image_topic: /image_raw
     camera_info_topic: /camera_info
+    marker_type: ChArUcoDiamond

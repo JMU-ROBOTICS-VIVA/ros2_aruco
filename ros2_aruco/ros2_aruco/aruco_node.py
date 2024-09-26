@@ -1,6 +1,7 @@
 """
-This node detects Aruco markers in images and publishes their IDs, poses, and additional information. It supports three types of markers: 
-Canonical Aruco markers, ChArUco diamond markers, and ChArUco boards. The type of marker to detect is specified via the `marker_type` parameter.
+This node detects Aruco markers in images and publishes their IDs, poses, and additional information as Items and MArkers.
+It supports three types of markers: Canonical Aruco markers, ChArUco diamond markers, and ChArUco boards.
+The type of marker to detect is specified via the `marker_type` parameter.
 
 Subscriptions:
    /camera/image_raw (sensor_msgs.msg.Image)
@@ -49,6 +50,7 @@ import tf_transformations
 from sensor_msgs.msg import CameraInfo, Image
 from geometry_msgs.msg import Pose, TransformStamped, Point32
 from visualization_msgs.msg import Marker, MarkerArray
+from vision_msgs.msg import BoundingBox2D, Pose2D, Point2D
 from std_msgs.msg import ColorRGBA
 from optimus_msgs.msg import ItemArray, Item  # Importing from optimus_msgs
 import tf2_ros
@@ -105,7 +107,7 @@ class ArucoNode(rclpy.node.Node):
             value="Canonical",
             descriptor=ParameterDescriptor(
                 type=ParameterType.PARAMETER_STRING,
-                description="Marker type: Canonical, ChArUcoBoard, ChArUcoDiamond.",
+                description="Marker type: Canonical, ChArUcoDiamond, ChArUcoBoard.",
             ),
         )
 
@@ -332,7 +334,6 @@ class ArucoNode(rclpy.node.Node):
                 else:
                     self.get_logger().warn("Pose estimation for ChArUco board failed.")
 
-
     def create_item(self, marker_id, name, corners, tvec, rvec, img_msg):
         item = Item()
         item.id = int(marker_id)
@@ -349,6 +350,7 @@ class ArucoNode(rclpy.node.Node):
         if rvec is not None and rvec.shape == (3, 1):
             rvec = rvec.reshape(1, 3)
 
+        # Convert rvec to quaternion
         rot_matrix = np.eye(4)
         rot_matrix[0:3, 0:3] = cv2.Rodrigues(np.array(rvec[0]))[0]
         quat = tf_transformations.quaternion_from_matrix(rot_matrix)
@@ -359,8 +361,8 @@ class ArucoNode(rclpy.node.Node):
         item.pose.orientation.w = quat[3]
 
         item.name = name
-        item.confidence = 1.0
-        item.color = ColorRGBA(r=1.0, g=0.0, b=0.0, a=1.0)
+        item.confidence = 1.0  # Assuming full confidence
+        item.color = ColorRGBA(r=0.0, g=1.0, b=1.0, a=1.0) # Cyan color
         
         # Handle both types of corners (ChArUco board and ArUco markers)
         if len(corners) == 1:
@@ -369,7 +371,33 @@ class ArucoNode(rclpy.node.Node):
         else:
             # For standard ArUco markers
             item.pixel = Point32(x=float(corners[0][0][0]), y=float(corners[0][0][1]), z=0.0)
+        # Fill in additional item fields
+        item.weight = 0.0  # Example weight in grams, adjust as needed
+
+        # Euler angles (yaw, pitch, roll) computed from rotation matrix
+        rpy = tf_transformations.euler_from_matrix(rot_matrix)
+        item.euler_angles.yaw = rpy[0]
+        item.euler_angles.pitch = rpy[1]
+        item.euler_angles.roll = rpy[2]
+
+        # Dimensions (width, height, depth)
+        item.dimensions.width = self.marker_size
+        item.dimensions.height = self.marker_size
+        item.dimensions.depth = 0.001  # Thin Aruco marker assumed
+
+        # Populate pixel and bounding box information
+        item.pixel = Point32(x=float(corners[0][0][0]), y=float(corners[0][0][1]), z=0.0)
         
+        # Populate BoundingBox2D
+        bbox = BoundingBox2D()
+        bbox.center = Pose2D()
+        bbox.center.position = Point2D()
+        bbox.center.position.x = item.pixel.x
+        bbox.center.position.y = item.pixel.y
+        bbox.size_x = abs(corners[0][0][0] - corners[0][2][0])
+        bbox.size_y = abs(corners[0][0][1] - corners[0][2][1])
+        item.bbox = bbox
+
         return item
 
     def create_marker(self, item, img_msg):

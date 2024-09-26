@@ -6,7 +6,7 @@ package_name = 'ros2_aruco'
 
 setup(
     name=package_name,
-    version='0.1.0',
+    version='0.1.1',
     packages=[package_name],
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -17,10 +17,10 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='tommy',
+    maintainer='Tommy Jonsson',
     maintainer_email='tommy@bytemotion.se',
-    description='TODO: Package description',
-    license='TODO: License declaration',
+    description='ROS2 Aruco Marker Tracking for Optimus',
+    license='MIT',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
