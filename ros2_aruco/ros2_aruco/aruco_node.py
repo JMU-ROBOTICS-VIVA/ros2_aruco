@@ -388,15 +388,32 @@ class ArucoNode(rclpy.node.Node):
         # Populate pixel and bounding box information
         item.pixel = Point32(x=float(corners[0][0][0]), y=float(corners[0][0][1]), z=0.0)
         
-        # Populate BoundingBox2D
-        bbox = BoundingBox2D()
-        bbox.center = Pose2D()
-        bbox.center.position = Point2D()
-        bbox.center.position.x = item.pixel.x
-        bbox.center.position.y = item.pixel.y
-        bbox.size_x = abs(corners[0][0][0] - corners[0][2][0])
-        bbox.size_y = abs(corners[0][0][1] - corners[0][2][1])
-        item.bbox = bbox
+        # Compute bounding box from corners safely
+        if len(corners) > 0:
+            # Extract the x and y coordinates from the corners
+            x_values = [corner[0][0] for corner in corners]
+            y_values = [corner[0][1] for corner in corners]
+
+            x_min = min(x_values)
+            y_min = min(y_values)
+            x_max = max(x_values)
+            y_max = max(y_values)
+
+            bbox_width = x_max - x_min
+            bbox_height = y_max - y_min
+
+            # Populate BoundingBox2D
+            bbox = BoundingBox2D()
+            bbox.center = Pose2D()
+            bbox.center.position = Point2D()
+            bbox.center.position.x = x_min + bbox_width / 2
+            bbox.center.position.y = y_min + bbox_height / 2
+            bbox.size_x = float(bbox_width)
+            bbox.size_y = float(bbox_height)
+
+            item.bbox = bbox
+        else:
+            self.get_logger().warn(f"Invalid or insufficient corner points for marker {marker_id}")
 
         return item
 
