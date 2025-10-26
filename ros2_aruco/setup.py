@@ -1,4 +1,4 @@
-from setuptools import setup
+from setuptools import setup,find_packages
 import os
 from glob import glob
 
@@ -7,7 +7,11 @@ package_name = 'ros2_aruco'
 setup(
     name=package_name,
     version='0.1.0',
-    packages=[package_name],
+    #packages=find_packages(),
+    packages=find_packages(where='ros2_aruco'),
+    package_dir={'': 'ros2_aruco'},
+
+    
     data_files=[
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
@@ -21,7 +25,9 @@ setup(
     maintainer_email='nathan.r.sprague@gmail.com',
     description='TODO: Package description',
     license='TODO: License declaration',
-    tests_require=['pytest'],
+    extras_require={
+    'test': ['pytest'],
+    },
     entry_points={
         'console_scripts': [
             'aruco_node = ros2_aruco.aruco_node:main',

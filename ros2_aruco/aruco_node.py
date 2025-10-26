@@ -39,11 +39,15 @@ from sensor_msgs.msg import Image
 from geometry_msgs.msg import PoseArray, Pose
 from ros2_aruco_interfaces.msg import ArucoMarkers
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType
+import debugpy
+from collections import defaultdict, deque
+
 
 
 class ArucoNode(rclpy.node.Node):
     def __init__(self):
         super().__init__("aruco_node")
+        self.last_publish_time = self.get_clock().now()  # in __init__
 
         # Declare and read parameters
         self.declare_parameter(
@@ -139,15 +143,20 @@ class ArucoNode(rclpy.node.Node):
         # Set up publishers
         self.poses_pub = self.create_publisher(PoseArray, "aruco_poses", 10)
         self.markers_pub = self.create_publisher(ArucoMarkers, "aruco_markers", 10)
-
+        
         # Set up fields for camera parameters
         self.info_msg = None
         self.intrinsic_mat = None
         self.distortion = None
 
-        self.aruco_dictionary = cv2.aruco.Dictionary_get(dictionary_id)
-        self.aruco_parameters = cv2.aruco.DetectorParameters_create()
+        self.aruco_dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
+        self.aruco_parameters = cv2.aruco.DetectorParameters()
+        self.aruco_detector = cv2.aruco.ArucoDetector(self.aruco_dictionary, self.aruco_parameters)
+
         self.bridge = CvBridge()
+
+        self.window_size = 2
+        self.pose_history = defaultdict(lambda: deque(maxlen=self.window_size))  # or change 3 to any other size
 
     def info_callback(self, info_msg):
         self.info_msg = info_msg
@@ -156,12 +165,21 @@ class ArucoNode(rclpy.node.Node):
         # Assume that camera parameters will remain the same...
         self.destroy_subscription(self.info_sub)
 
+
     def image_callback(self, img_msg):
         if self.info_msg is None:
             self.get_logger().warn("No camera info has been received!")
             return
 
+        current_time = self.get_clock().now()
+        # if (current_time - self.last_publish_time).nanoseconds < 0.5 * 1e9:  # 0.5s = 2Hz
+        #     return
+        self.last_publish_time = current_time
+
+
         cv_image = self.bridge.imgmsg_to_cv2(img_msg, desired_encoding="mono8")
+        # cv2.imshow("ArucoNode input image", cv_image)
+        # cv2.waitKey(1)
         markers = ArucoMarkers()
         pose_array = PoseArray()
         if self.camera_frame == "":
@@ -174,42 +192,92 @@ class ArucoNode(rclpy.node.Node):
         markers.header.stamp = img_msg.header.stamp
         pose_array.header.stamp = img_msg.header.stamp
 
-        corners, marker_ids, rejected = cv2.aruco.detectMarkers(
-            cv_image, self.aruco_dictionary, parameters=self.aruco_parameters
-        )
+        # corners, marker_ids, rejected = cv2.aruco.detectMarkers(
+        #     cv_image, self.aruco_dictionary, parameters=self.aruco_parameters
+        # )
+        corners, marker_ids, rejected = self.aruco_detector.detectMarkers(cv_image)
         if marker_ids is not None:
             if cv2.__version__ > "4.0.0":
-                rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
-                    corners, self.marker_size, self.intrinsic_mat, self.distortion
-                )
+                rvecs = []
+                tvecs = []
+
+                # Loop over detected markers
+                for corner in corners:
+                    obj_points = np.array([
+                        [-self.marker_size / 2,  self.marker_size / 2, 0],
+                        [ self.marker_size / 2,  self.marker_size / 2, 0],
+                        [ self.marker_size / 2, -self.marker_size / 2, 0],
+                        [-self.marker_size / 2, -self.marker_size / 2, 0]
+                    ], dtype=np.float32)
+
+                    img_points = corner[0].astype(np.float32)
+
+                    retval, rvec, tvec = cv2.solvePnP(
+                        obj_points,
+                        img_points,
+                        self.intrinsic_mat,
+                        self.distortion
+                    )
+
+                    rvecs.append(rvec)
+                    tvecs.append(tvec)
+
             else:
                 rvecs, tvecs = cv2.aruco.estimatePoseSingleMarkers(
                     corners, self.marker_size, self.intrinsic_mat, self.distortion
                 )
+
+            
+            
             for i, marker_id in enumerate(marker_ids):
-                pose = Pose()
-                pose.position.x = tvecs[i][0][0]
-                pose.position.y = tvecs[i][0][1]
-                pose.position.z = tvecs[i][0][2]
+                
+                marker_id = marker_id[0]
+                if marker_id != 1:  
+                    continue  # Skip marker ID 1
+                    
+                # Compute pose
+                #position = np.array(tvecs[i][0])
+                position = np.array(tvecs[i].reshape(3,))
 
                 rot_matrix = np.eye(4)
-                rot_matrix[0:3, 0:3] = cv2.Rodrigues(np.array(rvecs[i][0]))[0]
+                rot_matrix[0:3, 0:3] = cv2.Rodrigues(rvecs[i].flatten())[0]
                 quat = tf_transformations.quaternion_from_matrix(rot_matrix)
 
-                pose.orientation.x = quat[0]
-                pose.orientation.y = quat[1]
-                pose.orientation.z = quat[2]
-                pose.orientation.w = quat[3]
+                # Add to history
+                self.pose_history[marker_id].append((position, quat))
+
+                # Compute averaged pose
+                poses = self.pose_history[marker_id]
+                avg_position = np.mean([p[0] for p in poses], axis=0)
+                
+                # Average quaternion using Slerp-like method (simplified)
+                quats = np.array([p[1] for p in poses])
+                avg_quat = quats[0]
+                if len(quats) > 1:
+                    for q in quats[1:]:
+                        avg_quat = tf_transformations.quaternion_slerp(avg_quat, q, 0.5)
+                avg_quat = avg_quat / np.linalg.norm(avg_quat)
+
+                # Populate ROS Pose
+                pose = Pose()
+                pose.position.x, pose.position.y, pose.position.z = avg_position
+                pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = avg_quat
 
                 pose_array.poses.append(pose)
                 markers.poses.append(pose)
-                markers.marker_ids.append(marker_id[0])
+                markers.marker_ids.append(marker_id)
+                # print(f"Marker ID: {marker_id}, Position: {avg_position}, Orientation: {avg_quat}")
 
             self.poses_pub.publish(pose_array)
             self.markers_pub.publish(markers)
 
-
 def main():
+
+    # debugpy.listen(("localhost", 5678))  # Port for debugger to connect
+    # print("Waiting for debugger to attach...")
+    # debugpy.wait_for_client()  # Ensures the debugger connects before continuing
+    # print("Debugger connected.")
+        
     rclpy.init()
     node = ArucoNode()
     rclpy.spin(node)
