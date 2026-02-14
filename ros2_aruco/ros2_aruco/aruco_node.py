@@ -33,7 +33,7 @@ from rclpy.qos import qos_profile_sensor_data
 from cv_bridge import CvBridge
 import numpy as np
 import cv2
-import tf_transformations
+from transforms3d.quaternions import mat2quat
 from sensor_msgs.msg import CameraInfo
 from sensor_msgs.msg import Image
 from geometry_msgs.msg import PoseArray, Pose
@@ -194,7 +194,7 @@ class ArucoNode(rclpy.node.Node):
 
                 rot_matrix = np.eye(4)
                 rot_matrix[0:3, 0:3] = cv2.Rodrigues(np.array(rvecs[i][0]))[0]
-                quat = tf_transformations.quaternion_from_matrix(rot_matrix)
+                quat = mat44_to_quat_xyzw(rot_matrix)
 
                 pose.orientation.x = quat[0]
                 pose.orientation.y = quat[1]
@@ -208,6 +208,11 @@ class ArucoNode(rclpy.node.Node):
             self.poses_pub.publish(pose_array)
             self.markers_pub.publish(markers)
 
+def mat44_to_quat_xyzw(T):
+    # source: https://docs.ros.org/en/jazzy/p/tf_transformations/#context
+    mat33 = T[:3, :3] # matrice 4x4 to matrice 3x3 (remove the translation part)
+    q = mat2quat(mat33)
+    return [q[1], q[2], q[3], q[0]] # quaternion wxyz to quaternion xyzw
 
 def main():
     rclpy.init()
