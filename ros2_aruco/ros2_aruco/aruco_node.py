@@ -2,8 +2,8 @@
 This node locates Aruco AR markers in images and publishes their ids and poses.
 
 Subscriptions:
-   /camera/image_raw (sensor_msgs.msg.Image)
-   /camera/camera_info (sensor_msgs.msg.CameraInfo)
+   /camera/image_raw (sensor_msgs.msg.Image, raw transport)
+   /camera/image_raw/compressed (sensor_msgs.msg.CompressedImage, compressed transport)
    /camera/camera_info (sensor_msgs.msg.CameraInfo)
 
 Published Topics:
@@ -18,32 +18,65 @@ Parameters:
     marker_size - size of the markers in meters (default .0625)
     aruco_dictionary_id - dictionary that was used to generate markers
                           (default DICT_5X5_250)
-    image_topic - image topic to subscribe to (default /camera/image_raw)
+    image_topic - base image topic (default /camera/image_raw)
+    image_transport - raw or compressed (default raw); compressed mode appends
+                      /compressed unless already present in image_topic
     camera_info_topic - camera info topic to subscribe to
                          (default /camera/camera_info)
+    code_version - read-only version of this node
+    code_sha256 - read-only SHA-256 of the module file at startup
 
 Author: Nathan Sprague
-Version: 10/26/2020
+Original version: 10/26/2020
 
 """
 
+import hashlib
+from pathlib import Path
+
 import rclpy
 import rclpy.node
-from rclpy.qos import qos_profile_sensor_data
-from cv_bridge import CvBridge
+from rclpy.qos import QoSProfile, HistoryPolicy, ReliabilityPolicy, qos_profile_sensor_data
+from cv_bridge import CvBridge, CvBridgeError
 import numpy as np
 import cv2
 import tf_transformations
 from sensor_msgs.msg import CameraInfo
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, CompressedImage
 from geometry_msgs.msg import PoseArray, Pose
 from ros2_aruco_interfaces.msg import ArucoMarkers
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 
 
+CODE_VERSION = "1.1.0"
+
+
 class ArucoNode(rclpy.node.Node):
     def __init__(self):
         super().__init__("aruco_node")
+
+        # Record the source identity once at startup, independent of overlays.
+        source_path = Path(__file__).resolve()
+        code_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+        for name, value, description in (
+            ("code_version", CODE_VERSION, "Version of the ArUco node."),
+            ("code_sha256", code_sha256, "SHA-256 of the module file at startup."),
+        ):
+            self.declare_parameter(
+                name=name,
+                value=value,
+                descriptor=ParameterDescriptor(
+                    type=ParameterType.PARAMETER_STRING,
+                    description=description,
+                    read_only=True,
+                ),
+                ignore_override=True,
+            )
+
+        self.get_logger().info(f"ArUco node version: {CODE_VERSION}")
+        self.get_logger().info(f"Source SHA-256: {code_sha256}")
+        self.get_logger().info(f"Source file: {source_path}")
 
         # Declare and read parameters
         self.declare_parameter(
@@ -69,7 +102,17 @@ class ArucoNode(rclpy.node.Node):
             value="/camera/image_raw",
             descriptor=ParameterDescriptor(
                 type=ParameterType.PARAMETER_STRING,
-                description="Image topic to subscribe to.",
+                description="Base image topic; may include /compressed in compressed mode.",
+            ),
+        )
+
+        self.declare_parameter(
+            name="image_transport",
+            value="raw",
+            descriptor=ParameterDescriptor(
+                type=ParameterType.PARAMETER_STRING,
+                description="Image transport: raw or compressed (set at startup).",
+                read_only=True,
             ),
         )
 
@@ -104,6 +147,23 @@ class ArucoNode(rclpy.node.Node):
         image_topic = (
             self.get_parameter("image_topic").get_parameter_value().string_value
         )
+        self.image_transport = self.get_parameter("image_transport").value
+        if self.image_transport not in ("raw", "compressed"):
+            raise ValueError("image_transport must be 'raw' or 'compressed'")
+
+        if self.image_transport == "compressed":
+            image_topic = image_topic.rstrip("/")
+            if not image_topic.endswith("/compressed"):
+                image_topic += "/compressed"
+            image_msg_type = CompressedImage
+        else:
+            if image_topic.rstrip("/").endswith("/compressed"):
+                raise ValueError(
+                    "A /compressed image topic requires image_transport:=compressed"
+                )
+            image_msg_type = Image
+
+        self.get_logger().info(f"Image transport: {self.image_transport}")
         self.get_logger().info(f"Image topic: {image_topic}")
 
         info_topic = (
@@ -132,8 +192,14 @@ class ArucoNode(rclpy.node.Node):
             CameraInfo, info_topic, self.info_callback, qos_profile_sensor_data
         )
 
-        self.create_subscription(
-            Image, image_topic, self.image_callback, qos_profile_sensor_data
+        # Prefer current frames to queued or retransmitted stale images.
+        image_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
+        self.image_sub = self.create_subscription(
+            image_msg_type, image_topic, self.image_callback, image_qos
         )
 
         # Set up publishers
@@ -147,6 +213,8 @@ class ArucoNode(rclpy.node.Node):
 
         self.aruco_dictionary = cv2.aruco.Dictionary_get(dictionary_id)
         self.aruco_parameters = cv2.aruco.DetectorParameters_create()
+        self.aruco_parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self.get_logger().info("Corner refinement: SUBPIX")
         self.bridge = CvBridge()
 
     def info_callback(self, info_msg):
@@ -161,7 +229,24 @@ class ArucoNode(rclpy.node.Node):
             self.get_logger().warn("No camera info has been received!")
             return
 
-        cv_image = self.bridge.imgmsg_to_cv2(img_msg, desired_encoding="mono8")
+        try:
+            if self.image_transport == "compressed":
+                cv_image = self.bridge.compressed_imgmsg_to_cv2(
+                    img_msg, desired_encoding="mono8"
+                )
+            else:
+                cv_image = self.bridge.imgmsg_to_cv2(
+                    img_msg, desired_encoding="mono8"
+                )
+        except (CvBridgeError, cv2.error) as exc:
+            self.get_logger().warn(
+                f"Unable to decode image: {exc}", throttle_duration_sec=5.0
+            )
+            return
+
+        if cv_image is None or cv_image.size == 0:
+            self.get_logger().warn("Empty image received", throttle_duration_sec=5.0)
+            return
         markers = ArucoMarkers()
         pose_array = PoseArray()
         if self.camera_frame == "":
