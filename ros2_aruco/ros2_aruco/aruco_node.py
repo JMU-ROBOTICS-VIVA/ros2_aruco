@@ -40,7 +40,14 @@ from rclpy.qos import QoSProfile, HistoryPolicy, ReliabilityPolicy, qos_profile_
 from cv_bridge import CvBridge, CvBridgeError
 import numpy as np
 import cv2
-import tf_transformations
+try:
+    from tf_transformations import quaternion_from_matrix
+except ImportError:
+    from transforms3d.quaternions import mat2quat
+
+    def quaternion_from_matrix(matrix):
+        w, x, y, z = mat2quat(np.asarray(matrix)[0:3, 0:3])
+        return np.array([x, y, z, w])
 from sensor_msgs.msg import CameraInfo
 from sensor_msgs.msg import Image, CompressedImage
 from geometry_msgs.msg import PoseArray, Pose
@@ -279,7 +286,7 @@ class ArucoNode(rclpy.node.Node):
 
                 rot_matrix = np.eye(4)
                 rot_matrix[0:3, 0:3] = cv2.Rodrigues(np.array(rvecs[i][0]))[0]
-                quat = tf_transformations.quaternion_from_matrix(rot_matrix)
+                quat = quaternion_from_matrix(rot_matrix)
 
                 pose.orientation.x = quat[0]
                 pose.orientation.y = quat[1]
