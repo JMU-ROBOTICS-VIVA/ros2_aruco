@@ -23,6 +23,9 @@ Parameters:
                       /compressed unless already present in image_topic
     camera_info_topic - camera info topic to subscribe to
                          (default /camera/camera_info)
+    allowed_marker_ids - startup allowlist; [-1] accepts every ID (default)
+    save_unexpected_detections - save diagnostic PNGs for rejected IDs (default false)
+    diagnostic_image_directory - local directory for diagnostic PNGs
     code_version - read-only version of this node
     code_sha256 - read-only SHA-256 of the module file at startup
 
@@ -32,6 +35,8 @@ Original version: 10/26/2020
 """
 
 import hashlib
+import time
+from collections import Counter
 from pathlib import Path
 
 import rclpy
@@ -48,7 +53,7 @@ from ros2_aruco_interfaces.msg import ArucoMarkers
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 
 
-CODE_VERSION = "1.1.0"
+CODE_VERSION = "1.2.0"
 
 
 class ArucoNode(rclpy.node.Node):
@@ -132,6 +137,59 @@ class ArucoNode(rclpy.node.Node):
                 type=ParameterType.PARAMETER_STRING,
                 description="Camera optical frame to use.",
             ),
+        )
+
+        self.declare_parameter(
+            "allowed_marker_ids",
+            [-1],
+            ParameterDescriptor(
+                type=ParameterType.PARAMETER_INTEGER_ARRAY,
+                description="Allowed marker IDs; [-1] means accept all.",
+                read_only=True,
+            ),
+        )
+        self.declare_parameter(
+            "save_unexpected_detections",
+            False,
+            ParameterDescriptor(
+                type=ParameterType.PARAMETER_BOOL,
+                description="Save images when an ID outside the allowlist is detected.",
+                read_only=True,
+            ),
+        )
+        self.declare_parameter(
+            "diagnostic_image_directory",
+            "/tmp/zeta_aruco_debug",
+            ParameterDescriptor(
+                type=ParameterType.PARAMETER_STRING,
+                description="Directory for unexpected-detection diagnostic images.",
+                read_only=True,
+            ),
+        )
+
+        allowed = list(self.get_parameter("allowed_marker_ids").value)
+        if allowed != [-1] and (not allowed or any(i < 0 for i in allowed)):
+            raise ValueError("allowed_marker_ids must be [-1] or nonnegative IDs")
+        self.allowed_marker_ids = None if allowed == [-1] else set(allowed)
+        self.save_unexpected_detections = self.get_parameter(
+            "save_unexpected_detections"
+        ).value
+        self.diagnostic_image_directory = Path(
+            self.get_parameter("diagnostic_image_directory").value
+        ).expanduser()
+        self.raw_id_counts = Counter()
+        self.accepted_id_counts = Counter()
+        self.unexpected_id_counts = Counter()
+        self.last_diagnostic_time = float("-inf")
+        self.saved_diagnostic_events = 0
+        self.get_logger().info(
+            "Allowed marker IDs: "
+            + ("all" if self.allowed_marker_ids is None
+               else str(sorted(self.allowed_marker_ids)))
+        )
+        self.get_logger().info(
+            f"Save unexpected detections: {self.save_unexpected_detections}; "
+            f"directory: {self.diagnostic_image_directory}"
         )
 
         self.marker_size = (
@@ -224,6 +282,90 @@ class ArucoNode(rclpy.node.Node):
         # Assume that camera parameters will remain the same...
         self.destroy_subscription(self.info_sub)
 
+    def filter_detections(self, image, corners, marker_ids, stamp):
+        """Record raw detections and keep corresponding IDs and corners aligned."""
+        if marker_ids is None:
+            return corners, marker_ids
+
+        ids = [int(i) for i in marker_ids.reshape(-1)]
+        self.raw_id_counts.update(ids)
+        keep = [
+            i for i, marker_id in enumerate(ids)
+            if self.allowed_marker_ids is None
+            or marker_id in self.allowed_marker_ids
+        ]
+        unexpected = [
+            i for i, marker_id in enumerate(ids)
+            if self.allowed_marker_ids is not None
+            and marker_id not in self.allowed_marker_ids
+        ]
+        self.accepted_id_counts.update(ids[i] for i in keep)
+        self.unexpected_id_counts.update(ids[i] for i in unexpected)
+
+        # Limit both logging and disk I/O using wall-clock monotonic time.
+        # The filenames retain the incoming image's ROS timestamp for correlation.
+        now = time.monotonic()
+        if unexpected and now - self.last_diagnostic_time >= 1.0:
+            self.last_diagnostic_time = now
+            details = []
+            for i in unexpected:
+                points = np.asarray(corners[i]).reshape(4, 2)
+                sides = np.linalg.norm(
+                    points - np.roll(points, -1, axis=0), axis=1
+                )
+                details.append(
+                    f"id={ids[i]}, side_px="
+                    f"{np.round(sides, 1).tolist()}, "
+                    f"corners={np.round(points, 1).tolist()}"
+                )
+            self.get_logger().warn(
+                f"Unexpected ArUco at {stamp.sec}.{stamp.nanosec:09d}: "
+                f"raw_ids={ids}; image={image.shape[1]}x{image.shape[0]}; "
+                + "; ".join(details)
+                + f"; cumulative raw={dict(self.raw_id_counts)}, "
+                f"accepted={dict(self.accepted_id_counts)}, "
+                f"unexpected={dict(self.unexpected_id_counts)}"
+            )
+            if self.save_unexpected_detections and self.saved_diagnostic_events < 100:
+                self.save_diagnostic_images(image, corners, ids, stamp)
+
+        if not keep:
+            return (), None
+        return [corners[i] for i in keep], marker_ids[keep]
+
+    def save_diagnostic_images(self, image, corners, ids, stamp):
+        """Save the exact detector input and an annotated copy, locally."""
+        # Cap attempts per process as well as rate to bound disk usage.
+        self.saved_diagnostic_events += 1
+        try:
+            self.diagnostic_image_directory.mkdir(parents=True, exist_ok=True)
+            prefix = (
+                f"aruco_{stamp.sec}_{stamp.nanosec:09d}_{time.time_ns()}"
+            )
+            raw_path = self.diagnostic_image_directory / f"{prefix}_input.png"
+            annotated_path = self.diagnostic_image_directory / f"{prefix}_annotated.png"
+            annotated = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+            for i, marker_id in enumerate(ids):
+                points = np.rint(corners[i]).astype(np.int32).reshape(4, 2)
+                allowed = self.allowed_marker_ids is None or marker_id in self.allowed_marker_ids
+                color = (0, 200, 0) if allowed else (0, 0, 255)
+                cv2.polylines(annotated, [points], True, color, 2)
+                x, y = (int(v) for v in points[0])
+                label = f"ID {marker_id} " + ("OK" if allowed else "REJECTED")
+                cv2.putText(
+                    annotated, label, (max(0, x), max(15, y - 5)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA,
+                )
+            if not cv2.imwrite(str(raw_path), image):
+                raise OSError(f"Could not write {raw_path}")
+            if not cv2.imwrite(str(annotated_path), annotated):
+                raise OSError(f"Could not write {annotated_path}")
+            self.get_logger().info(f"Saved ArUco diagnostic: {annotated_path}")
+            if self.saved_diagnostic_events == 100:
+                self.get_logger().info("ArUco diagnostic capture limit reached (100 events)")
+        except (OSError, cv2.error) as exc:
+            self.get_logger().warn(f"Unable to save ArUco diagnostic: {exc}")
+
     def image_callback(self, img_msg):
         if self.info_msg is None:
             self.get_logger().warn("No camera info has been received!")
@@ -261,6 +403,9 @@ class ArucoNode(rclpy.node.Node):
 
         corners, marker_ids, rejected = cv2.aruco.detectMarkers(
             cv_image, self.aruco_dictionary, parameters=self.aruco_parameters
+        )
+        corners, marker_ids = self.filter_detections(
+            cv_image, corners, marker_ids, img_msg.header.stamp
         )
         if marker_ids is not None:
             if cv2.__version__ > "4.0.0":
